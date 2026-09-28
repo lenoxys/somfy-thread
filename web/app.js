@@ -15,7 +15,7 @@ let lastPort = null;
 // Serial console contract version this site targets. Must match the firmware's
 // SOMFY_PROTO (main/app_main.cpp); a board reporting a lower proto is refused
 // and prompted to update. Bump both together when the command set changes.
-const REQUIRED_PROTO = 10;
+const REQUIRED_PROTO = 11;
 
 /** Append a line to the on-screen serial log. */
 function log(s) {

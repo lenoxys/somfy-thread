@@ -15,6 +15,8 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_app_desc.h"
+#include "esp_system.h"
+#include "driver/usb_serial_jtag.h"
 #include "nvs_flash.h"
 #include "esp_console.h"
 #include "freertos/FreeRTOS.h"
@@ -639,11 +641,12 @@ static int app_matter_fabric_count(void)
  *         1 detached, 2 child, 3 router, 4 leader. >= 2 means attached to the
  *         mesh. Lets the web show the Thread layer distinctly from Matter
  *         fabrics — the two are separate (a fabric is a Matter admin; Thread is
- *         the 802.15.4 network the device joins).
+ *         the 802.15.4 network the device joins). -1 when the OpenThread lock
+ *         stays busy past 100 ms (role unknown, not detached).
  */
 static int app_thread_role(void)
 {
-    int role = 0;
+    int role = -1;
     if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
         otInstance *inst = esp_openthread_get_instance();
         if (inst) role = (int) otThreadGetDeviceRole(inst);
@@ -652,9 +655,99 @@ static int app_thread_role(void)
     return role;
 }
 
+#define DIAG_NS           "diag"
+#define DIAG_HIST_LEN     8
+#define DIAG_SAVE_MIN_MS  (60 * 1000)
+#define DIAG_SAVE_MAX_MS  (5 * 60 * 1000)
+
+/**
+ * One boot in the persisted diagnostic history: the esp_reset_reason_t that
+ * started it, how long it ran (minutes, as of the last checkpoint), how many
+ * times the steady fabric + Thread state was lost, and how many polls found the
+ * OpenThread lock busy past app_thread_role's 100 ms wait.
+ */
+typedef struct {
+    uint32_t up_min;
+    uint16_t drops;
+    uint16_t busy;
+    uint8_t  reason;
+} diag_boot_t;
+
+static uint32_t    s_diag_boots;
+static diag_boot_t s_diag_hist[DIAG_HIST_LEN];
+
+/**
+ * Write the boot counter and history to the `diag` NVS namespace.
+ */
+static void diag_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(DIAG_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u32(h, "boots", s_diag_boots);
+    nvs_set_blob(h, "hist", s_diag_hist, sizeof(s_diag_hist));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/**
+ * Load the persisted history, push a new entry for this boot with its reset
+ * reason, and save. Runs once at boot, after NVS is initialised.
+ */
+static void diag_boot(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(DIAG_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_diag_hist);
+        nvs_get_u32(h, "boots", &s_diag_boots);
+        if (nvs_get_blob(h, "hist", s_diag_hist, &len) != ESP_OK || len != sizeof(s_diag_hist))
+            memset(s_diag_hist, 0, sizeof(s_diag_hist));
+        nvs_close(h);
+    }
+    memmove(&s_diag_hist[1], &s_diag_hist[0], sizeof(s_diag_hist) - sizeof(s_diag_hist[0]));
+    s_diag_hist[0] = {};
+    s_diag_hist[0].reason = (uint8_t) esp_reset_reason();
+    s_diag_boots++;
+    diag_save();
+}
+
+/**
+ * @return Short name for an esp_reset_reason_t value, "unknown" otherwise.
+ */
+static const char *reset_reason_name(uint8_t r)
+{
+    switch ((esp_reset_reason_t) r) {
+    case ESP_RST_POWERON:    return "poweron";
+    case ESP_RST_EXT:        return "ext";
+    case ESP_RST_SW:         return "sw";
+    case ESP_RST_PANIC:      return "panic";
+    case ESP_RST_INT_WDT:    return "int_wdt";
+    case ESP_RST_TASK_WDT:   return "task_wdt";
+    case ESP_RST_WDT:        return "wdt";
+    case ESP_RST_DEEPSLEEP:  return "deepsleep";
+    case ESP_RST_BROWNOUT:   return "brownout";
+    case ESP_RST_USB:        return "usb";
+    case ESP_RST_JTAG:       return "jtag";
+    case ESP_RST_PWR_GLITCH: return "pwr_glitch";
+    default:                 return "unknown";
+    }
+}
+
+/**
+ * @return True for resets that mean a fault (crash, watchdog, supply dip) rather
+ *         than a power-up or a requested restart.
+ */
+static bool reset_reason_abnormal(esp_reset_reason_t r)
+{
+    return r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT ||
+           r == ESP_RST_WDT || r == ESP_RST_BROWNOUT || r == ESP_RST_PWR_GLITCH;
+}
+
 #define STATUS_LED_PERIOD_MS    250
 #define STATUS_LED_GREEN_OFF_MS (5 * 60 * 1000)
 #define STATUS_LED_LEVEL        16
+#define STATUS_LED_BOOT_MS      1000
+#define STATUS_LED_FAULT_FLASHES 10
+#define STATUS_LED_FAULT_MS     150
 
 /**
  * Onboarding status on the on-board RGB LED, polled every STATUS_LED_PERIOD_MS
@@ -665,6 +758,10 @@ static int app_thread_role(void)
  * not on the Thread mesh; green = both. After STATUS_LED_GREEN_OFF_MS of steady
  * green the LED goes dark; leaving green shows the status again. Uses the second
  * RMT TX channel (somfy_rts holds the first).
+ * Every boot first shows cyan for STATUS_LED_BOOT_MS, or red/white alternating
+ * after a fault reset (reset_reason_abnormal), so a reboot is visible. The same
+ * poll counts drops and busy reads into this boot's diag entry and checkpoints
+ * it to NVS: within DIAG_SAVE_MIN_MS of a change, else every DIAG_SAVE_MAX_MS.
  */
 static void status_led_task(void *)
 {
@@ -679,11 +776,46 @@ static void status_led_task(void *)
         ESP_LOGW(TAG, "status LED init failed");
         vTaskDelete(NULL);
     }
+    if (reset_reason_abnormal(esp_reset_reason())) {
+        for (int i = 0; i < STATUS_LED_FAULT_FLASHES; i++) {
+            uint8_t w = (i & 1) ? STATUS_LED_LEVEL : 0;
+            led_strip_set_pixel(led, 0, STATUS_LED_LEVEL, w, w);
+            led_strip_refresh(led);
+            vTaskDelay(pdMS_TO_TICKS(STATUS_LED_FAULT_MS));
+        }
+    } else {
+        led_strip_set_pixel(led, 0, 0, STATUS_LED_LEVEL, STATUS_LED_LEVEL);
+        led_strip_refresh(led);
+        vTaskDelay(pdMS_TO_TICKS(STATUS_LED_BOOT_MS));
+    }
     int green_ms = 0;
     bool phase = false;
+    int last_role = 0;
+    bool was_green = false, dirty = false;
+    int64_t saved_ms = 0;
     for (;;) {
+        diag_boot_t *d = &s_diag_hist[0];
         bool fabric = app_matter_fabric_count() > 0;
-        bool thread = app_thread_role() >= OT_DEVICE_ROLE_CHILD;
+        int role = app_thread_role();
+        if (role < 0) {
+            role = last_role;
+            if (d->busy < UINT16_MAX) d->busy++;
+            dirty = true;
+        }
+        last_role = role;
+        bool thread = role >= OT_DEVICE_ROLE_CHILD;
+        if (was_green && !(fabric && thread)) {
+            if (d->drops < UINT16_MAX) d->drops++;
+            dirty = true;
+        }
+        was_green = fabric && thread;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        d->up_min = (uint32_t) (now_ms / 60000);
+        if (now_ms - saved_ms >= (dirty ? DIAG_SAVE_MIN_MS : DIAG_SAVE_MAX_MS)) {
+            diag_save();
+            saved_ms = now_ms;
+            dirty = false;
+        }
         bool win = chip::Server::GetInstance().GetCommissioningWindowManager().IsCommissioningWindowOpen();
         uint8_t r = 0, g = 0, b = 0;
         phase = !phase;
@@ -1056,7 +1188,7 @@ static int cmd_reg(int argc, char **argv)
  * its input/output changes in a way an older configuration site cannot handle.
  * The site refuses to configure a board whose proto is below the one it targets.
  */
-#define SOMFY_PROTO 10
+#define SOMFY_PROTO 11
 
 static int cmd_version(int, char **) { printf("somfy-thread %s proto %d\n", esp_app_get_description()->version, SOMFY_PROTO); return 0; }
 static int cmd_export(int, char **) { print_shades_json(false); return 0; }
@@ -1087,6 +1219,28 @@ static int cmd_fabrics(int, char **)
 static int cmd_reset(int, char **)   { printf("OK resetting\n"); LogErrorOnFailure(chip::DeviceLayer::PlatformMgr().ScheduleWork(factory_reset_work, 0)); return 0; }
 static int cmd_factory(int, char **) { printf("OK factory\n");   LogErrorOnFailure(chip::DeviceLayer::PlatformMgr().ScheduleWork(factory_reset_work, 1)); return 0; }
 static int cmd_reboot(int, char **)  { printf("OK rebooting\n"); esp_restart(); return 0; }
+/**
+ * `diag [clear]` — print the boot counter and the last DIAG_HIST_LEN boots
+ * (newest first, entry 0 is this boot) as JSON; `clear` keeps only this boot.
+ */
+static int cmd_diag(int argc, char **argv)
+{
+    if (argc >= 2 && !strcmp(argv[1], "clear")) {
+        s_diag_boots = 1;
+        memset(&s_diag_hist[1], 0, sizeof(s_diag_hist) - sizeof(s_diag_hist[0]));
+        diag_save();
+    }
+    int n = s_diag_boots < DIAG_HIST_LEN ? (int) s_diag_boots : DIAG_HIST_LEN;
+    printf("{\"boots\":%lu,\"hist\":[", (unsigned long) s_diag_boots);
+    for (int i = 0; i < n; i++) {
+        const diag_boot_t *b = &s_diag_hist[i];
+        printf("%s{\"reason\":\"%s\",\"rst\":%u,\"up_min\":%lu,\"drops\":%u,\"busy\":%u}", i ? "," : "",
+               reset_reason_name(b->reason), (unsigned) b->reason, (unsigned long) b->up_min,
+               (unsigned) b->drops, (unsigned) b->busy);
+    }
+    printf("]}\n");
+    return 0;
+}
 static int cmd_log(int argc, char **argv)
 {
     if (argc >= 2) { s_diag_logs = atoi(argv[1]) != 0; set_diag_logs(s_diag_logs); }
@@ -1125,9 +1279,29 @@ static void register_console(void)
         {"reset",  "Reset Matter+Thread (keeps shades) and reboot", NULL, &cmd_reset,  NULL},
         {"factory","Full factory reset: erase shades + Matter+Thread, reboot", NULL, &cmd_factory, NULL},
         {"reboot", "Reboot the device (no data change)",     NULL, &cmd_reboot, NULL},
+        {"diag",   "diag [clear] — boot count + last boots (reset reason, uptime, drops) as JSON", NULL, &cmd_diag, NULL},
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
         esp_console_cmd_register(&cmds[i]);
+}
+
+#define CONSOLE_HOST_POLL_MS 5000
+
+/**
+ * Start the serial console only once a USB host is present, polled every
+ * CONSOLE_HOST_POLL_MS. Without one, the
+ * USB-Serial-JTAG VFS read fails at once with EIO (usb_serial_jtag_vfs.c,
+ * usb_serial_jtag_is_connected), and esp-matter's shell loop
+ * (MainLoopESP32.cpp Engine::RunMainLoop) retries linenoise with no delay in a
+ * priority-5 task, starving the LED task and slowing Matter/Thread. Seen on a
+ * USB charger: LED frozen on its first colour, device sluggish.
+ */
+static void console_start_task(void *)
+{
+    while (!usb_serial_jtag_is_connected()) vTaskDelay(pdMS_TO_TICKS(CONSOLE_HOST_POLL_MS));
+    esp_matter::console::init();
+    register_console();
+    vTaskDelete(NULL);
 }
 
 /**
@@ -1190,12 +1364,13 @@ static void app_on_rx_frame(uint32_t addr, uint16_t code, uint8_t cmd)
 /**
  * Bring up storage, RF, the RF worker, and the Matter node (no endpoints yet),
  * start Matter, then restore an endpoint for each exposed shade and start the
- * serial console; finally log the onboarding codes. RF failure is non-fatal —
+ * serial console once a USB host appears; finally log the onboarding codes. RF failure is non-fatal —
  * Matter and config still run.
  */
 extern "C" void app_main(void)
 {
     blind_store_init();
+    diag_boot();
 
     s_rf_ok = cc1101_init(&s_cc);
     if (s_rf_ok) s_rf_ok = somfy_rts_init(&s_rts, &s_cc);
@@ -1226,10 +1401,8 @@ extern "C" void app_main(void)
     esp_matter::start(nullptr);
 
     restore_endpoints();
-    xTaskCreate(status_led_task, "led", 3072, NULL, 2, NULL);
-
-    esp_matter::console::init();
-    register_console();
+    xTaskCreate(status_led_task, "led", 4096, NULL, 2, NULL);
+    xTaskCreate(console_start_task, "con_start", 3072, NULL, 1, NULL);
 
     s_diag_logs = app_matter_fabric_count() == 0;
     set_diag_logs(s_diag_logs);
